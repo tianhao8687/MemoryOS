@@ -124,17 +124,11 @@ The HTTP service binds to loopback. Browser writes use an HttpOnly same-origin c
 ```powershell
 .\.venv\Scripts\python.exe -m memoryos --data-dir .\data status --json
 
-.\.venv\Scripts\python.exe -m memoryos --data-dir .\data propose \
-  --repo my-repo \
-  --title "Use FastAPI" \
-  --content "Use FastAPI for the local API."
+.\.venv\Scripts\python.exe -m memoryos --data-dir .\data propose --repo my-repo --title "Use FastAPI" --content "Use FastAPI for the local API."
 
-.\.venv\Scripts\python.exe -m memoryos --data-dir .\data current-truth \
-  --query "backend framework"
+.\.venv\Scripts\python.exe -m memoryos --data-dir .\data current-truth --query "backend framework"
 
-.\.venv\Scripts\python.exe -m memoryos --data-dir .\data debug-context \
-  "current backend constraints" \
-  --repo my-repo
+.\.venv\Scripts\python.exe -m memoryos --data-dir .\data debug-context "current backend constraints" my-repo
 ```
 
 Run `python -m memoryos --help` for the full CLI.
@@ -234,17 +228,17 @@ For the detailed protocol, incidents, failed runs, and claim boundaries, read [D
 MemoryOS also contains a fail-closed calibration path for learned retrieval behavior. Production learned weights are **not active**.
 
 <!-- MEMORYOS:READINESS:START -->
-### AI calibration readiness (generated)
+### AI calibration readiness (自动生成)
 
-> Single source of truth: `benchmarks/ai_calibration_v1/readiness.json`. Run `python scripts/sync_project_status.py --write` to refresh this block; do not edit it manually.
+> 单一事实源: `benchmarks/ai_calibration_v1/readiness.json`。请运行 `python scripts/sync_project_status.py --write` 更新本段; 不要手工修改。
 
-- Status: `protocol_ready_evidence_pending`
-- Production profile: `inactive`; production weights frozen: `yes`
-- Valid real-agent ablation pairs: `9`
-- AI Jury effective coverage: `1` model family / `1` provider
-- Sealed promotion: `0` tasks / `0` repositories / `0` sequences; approved: `no`
+- 状态: `protocol_ready_evidence_pending`
+- 生产 profile: `inactive`; 生产权重冻结: `yes`
+- 有效 real-agent 配对: `9`
+- AI Jury 有效覆盖: `1` 个模型家族 / `1` 个 provider
+- Sealed promotion: `0` tasks / `0` repositories / `0` sequences; 批准: `no`
 
-Current blockers:
+当前阻塞:
 
 1. Need order-swapped pairwise votes from at least three genuinely distinct model families and providers.
 2. Need usable train labels across at least three training repositories plus repository-held-out development observations; both the cross-repository and adaptive label-seeking pairs had unchanged outcomes and create no new labels.
