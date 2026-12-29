@@ -66,7 +66,7 @@ class Database:
 
     def schema_version(self) -> str:
         with self.engine.connect() as connection:
-            result = connection.execute(
+            result: str = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
             return str(result)
