@@ -1,14 +1,327 @@
 # MemoryOS
 
-> [开发问题总复盘：开发中遇到的问题、失败实验、修复证据与遗留风险](docs/DEVELOPMENT_PROBLEMS_RETROSPECTIVE.md)
->
-> [V2.3 最小充分上下文：瘦响应、Token 分账、Context Atom、Delta、证据门禁与当前限制](docs/MINIMUM_SUFFICIENT_CONTEXT.md)
->
-> [V2.2 Hardening Report：H-001～H-008 修复、迁移、测试、基准与限制](HARDENING_REPORT.md)
->
-> [DeepSeek Harness 实测总览：测试矩阵、失败根因、修复与证据边界](docs/DEEPSEEK_HARNESS_EVIDENCE.md)
->
-> 独立 DSH 插件：[tianhao8687/dsh-memoryos](https://github.com/tianhao8687/dsh-memoryos)
+**Local-first memory and reality layer for coding agents.**
+
+MemoryOS V2.3 是一个面向编码 Agent 的本地优先长期记忆系统。它不是把聊天记录简单塞进向量数据库，而是尝试回答更难的问题：
+
+- 这条信息现在还是真的吗？
+- 当时知道的事实是什么？
+- 代码已经变了，旧记忆是不是过期了？
+- 两条记忆冲突时，应该相信哪一条？
+- Agent 每一轮到底需要看到多少记忆，而不是把所有历史都重新塞回上下文？
+
+MemoryOS 把 **Memory（记忆）**、**Current Truth（当前事实）**、**Evidence（证据）**、**Temporal History（时间历史）**、**Git Freshness（代码新鲜度）** 和 **Context Compilation（上下文编译）** 放在同一套本地数据层中，并通过 MCP、HTTP、CLI 和 React Workbench 暴露给 Agent 与用户。
+
+当前源码版本：`2.3.0`
+
+---
+
+## 为什么做 MemoryOS
+
+普通 Agent 很擅长处理“现在这一轮”的上下文，但长期使用时会遇到几个真实问题：
+
+1. **记住了，但记错版本。**
+   例如项目曾经使用 PostgreSQL 17，后来升级到 PostgreSQL 18。如果旧记忆和新记忆同时被召回，Agent 反而更容易出错。
+
+2. **知道结论，却不知道证据来自哪里。**
+   MemoryOS 保存 Source（来源）、Claim（事实声明）和 Evidence（证据），让记忆可以追溯，而不是只剩一段摘要。
+
+3. **代码已经变了，记忆还停留在过去。**
+   MemoryOS 会结合 Git 和 Source Anchor（源码锚点）判断记忆是 `fresh`、`moved`、`suspect`、`stale` 还是 `unknown`。
+
+4. **上下文越多，不一定越好。**
+   V2.3 新增 Minimum Sufficient Context（最小充分上下文）能力，目标是在满足任务所需证据的前提下，减少重复记忆、无关历史和工具 Schema 带来的上下文成本。
+
+---
+
+## V2.3 核心能力
+
+### 1. 长期记忆与作用域隔离
+
+MemoryOS 保留多级 Scope（作用域）和多种 Memory Type（记忆类型），支持 repository、workspace 等不同范围的记忆隔离。
+
+不同项目、不同工作区之间的记忆不会因为关键词相似就自动混在一起。
+
+### 2. Current Truth（当前事实）
+
+MemoryOS 不只返回“搜到了什么”，还会尝试判断当前事实状态：
+
+- `resolved`：已经得到可采用的当前事实
+- `contested`：存在未解决冲突
+- `stale`：证据或代码已经明显过期
+- `unknown`：现有信息不足
+
+新事实可以 supersede（取代）旧事实，但旧版本不会被直接删除，因此仍然可以重建历史。
+
+### 3. 双时态历史
+
+ClaimIdentity（事实身份）和 ClaimVersion（事实版本）分离，并保存：
+
+- `transaction_from / transaction_to`：系统什么时候知道这件事
+- `valid_from / valid_to`：这件事在现实中什么时候有效
+
+因此 MemoryOS 可以区分：
+
+> “现在是什么？”
+
+和：
+
+> “当时我们知道的是什么？”
+
+### 4. Git-aware Freshness（Git 感知的新鲜度）
+
+对于代码相关记忆，MemoryOS 会保存 Source Anchor（源码锚点），并结合 Git 变化判断原证据是否仍然可靠。
+
+Python、TypeScript、JavaScript、Rust 支持 Tree-sitter（语法树解析）锚点；其他语言使用受限的 snippet/context hash（代码片段与上下文哈希）作为降级方案。
+
+### 5. Retrieval 2.0（检索 2.0）
+
+检索流程被拆成明确阶段：
+
+`candidate retrieval → fusion → governance scoring → rerank → diversity`
+
+即：
+
+`候选召回 → 多通道融合 → 治理评分 → 重排 → 去冗余`
+
+生产默认仍使用冻结的 FTS、vector、graph、temporal 基线，并保留明确的降级路径。
+
+### 6. Minimum Sufficient Context（最小充分上下文）
+
+V2.3 新增三种 Context Compiler（上下文编译器）模式：
+
+- `legacy`：兼容旧行为，当前默认
+- `msc_shadow`：计算 MSC，但只记录诊断，不改变生产返回
+- `msc`：返回瘦化后的最小充分上下文
+
+MSC 会考虑：
+
+- task intent（任务意图）
+- truth / freshness（事实状态与新鲜度）
+- evidence coverage（证据覆盖）
+- utility / cost（价值与成本）
+- token budget（Token 预算）
+- conflict safety（冲突安全）
+
+在证据门禁没有通过前，MemoryOS **不会自动把 MSC 或 learned retrieval profile 切成默认生产策略**。
+
+### 7. Delta Context（增量上下文）
+
+调用方可以传入 `previous_context_id`，让 MemoryOS 判断这一轮到底发生了什么变化。
+
+如果 Delta（增量）已经不划算、上下文状态不完整或策略发生变化，系统会自动回退到 Full Rebase（完整重建）。
+
+### 8. sqlite-vec（SQLite 向量扩展）
+
+V2.3 支持持久化 sqlite-vec namespace（向量命名空间），按 provider / model / dimension 隔离。
+
+如果扩展不可用，系统有明确的 Exact NumPy（精确 NumPy 检索）降级路径，不会因为 ANN（近似最近邻）不可用而阻止 MemoryOS 启动。
+
+### 9. MCP Profiles（MCP 工具配置档）
+
+V2.3 提供固定 Profile：
+
+- `all`
+- `core`
+- `context`
+- `governance`
+- `debug`
+
+其中 `context` 只暴露 `memory_context`，适合希望减少每轮工具 Schema 重复发送成本的只读 Agent。
+
+当前兼容 `all` Profile 共提供 12 个 stdio MCP 工具。
+
+---
+
+## Windows 2.3.0 构建状态
+
+MemoryOS V2.3.0 已经在真实 Windows runner 上完成 PyInstaller（Python 打包）构建，并通过 packaged production smoke test（发行包生产冒烟测试）。
+
+已经验证：
+
+- V1 `0001_initial` 数据库可自动迁移到 `0005_context_efficiency`
+- 旧数据在迁移后仍然存在
+- HTTP API 可启动
+- React UI 可访问
+- CLI 可执行
+- MCP Profile 与工具集合正确
+- sqlite-vec runtime 已打包
+- Tree-sitter runtime 已打包
+- 重启后数据仍然持久化
+- 前端生产资源已包含在发行目录中
+
+当前 Windows 构建形式为 PyInstaller `onedir`（单目录发行）。**必须保留整个 `MemoryOS` 目录，不能只复制 `MemoryOS.exe`。**
+
+> 当前构建已经验证可用，但在正式 merge / tag / GitHub Release 之前，应称为 verified build artifact（已验证构建产物），而不是已经发布的正式 Release（二进制正式版本）。
+
+---
+
+## Windows 发行包运行
+
+解压完整发行目录后：
+
+```powershell
+.\MemoryOS\MemoryOS.exe --data-dir .\memoryos-data serve
+```
+
+如果不希望启动后自动打开浏览器：
+
+```powershell
+.\MemoryOS\MemoryOS.exe --data-dir .\memoryos-data serve --no-open
+```
+
+查看状态：
+
+```powershell
+.\MemoryOS\MemoryOS.exe --data-dir .\memoryos-data status --json
+```
+
+未传 `--data-dir` 时，Windows 默认数据目录为：
+
+```text
+%LOCALAPPDATA%\MemoryOS
+```
+
+也可以通过 `MEMORYOS_HOME` 覆盖默认目录。
+
+---
+
+## 从源码运行
+
+要求：
+
+- Python 3.12
+- Node.js 20.19+
+- pnpm 11
+
+Windows PowerShell：
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+
+Set-Location web
+pnpm install --frozen-lockfile
+pnpm build
+Set-Location ..
+
+.\.venv\Scripts\python.exe -m memoryos --data-dir .\data serve --no-open
+```
+
+如果需要可选 ANN（近似最近邻）能力：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[ann]"
+```
+
+---
+
+## 常用 CLI
+
+```powershell
+# 查看状态
+.\.venv\Scripts\python.exe -m memoryos --data-dir .\data status --json
+
+# 提议一条记忆
+.\.venv\Scripts\python.exe -m memoryos --data-dir .\data propose `
+  --repo my-repo `
+  --title "Use FastAPI" `
+  --content "Use FastAPI for the local API."
+
+# 查询当前事实
+.\.venv\Scripts\python.exe -m memoryos --data-dir .\data current-truth `
+  --query "backend framework"
+
+# 调试最终上下文
+.\.venv\Scripts\python.exe -m memoryos --data-dir .\data debug-context `
+  "current backend constraints" `
+  --repo my-repo
+
+# 运行记忆 consolidation（整合）
+.\.venv\Scripts\python.exe -m memoryos --data-dir .\data consolidate `
+  --scope-key my-repo
+
+# 重建向量索引
+.\.venv\Scripts\python.exe -m memoryos --data-dir .\data vector-rebuild
+
+# 根据当前仓库刷新某条代码记忆
+.\.venv\Scripts\python.exe -m memoryos --data-dir .\data refresh `
+  <memory-id> `
+  --repository-path C:\path\to\repo
+
+# 备份
+.\.venv\Scripts\python.exe -m memoryos --data-dir .\data backup `
+  --output .\backup.zip
+```
+
+完整命令：
+
+```powershell
+python -m memoryos --help
+```
+
+---
+
+## DeepSeek Harness 集成
+
+DeepSeek Harness 的 MemoryOS 集成已经拆分为独立项目：
+
+[dsh-memoryos](https://github.com/tianhao8687/dsh-memoryos)
+
+当前已验证的能力包括：
+
+- 安装与卸载
+- Full / Progressive / Explain / Delta 模式
+- 自然语言“开启 OS / 关闭 OS”
+- 开关状态跨重启保存
+- 严格 `no_memory` 模式保持零 MemoryOS Schema
+- 跨 Session 写入与重新召回
+- Current Truth 更新
+- 活动上下文被淘汰后仍可从长期记忆恢复信息
+
+需要强调：这些结果证明了集成链路和部分效率信号，但**目前没有足够的跨任务证据证明 MemoryOS 会稳定提高所有真实 Agent 的成功率**。
+
+完整证据边界见：
+
+- [DeepSeek Harness 实测总览](docs/DEEPSEEK_HARNESS_EVIDENCE.md)
+- [Context Efficiency Benchmark](benchmarks/context_efficiency/README.md)
+
+---
+
+## 验证与证据
+
+MemoryOS 区分“功能可用”和“模型效果已经被证明”。
+
+当前可以明确声称：
+
+- 数据库迁移链路可工作
+- 记忆写入、读取和重启持久化可工作
+- Current Truth / conflict / temporal history 的确定性路径有测试覆盖
+- Windows 2.3.0 发行目录可以真实构建并通过 package smoke
+- MSC dry-run 与 Context Efficiency 执行器可以复现
+
+当前**不能**声称：
+
+- learned retrieval profile 已经达到生产激活标准
+- MSC 已经被真实多模型证据证明应默认开启
+- MemoryOS 可以普遍提高任意 Agent、任意代码任务的成功率
+- 当前校准数据已经足够支持自动 promotion（自动晋升）
+
+详细报告：
+
+- [V2.3 Minimum Sufficient Context](docs/MINIMUM_SUFFICIENT_CONTEXT.md)
+- [V2.2 Hardening Report](HARDENING_REPORT.md)
+- [V2.1 Acceptance](docs/ACCEPTANCE.md)
+- [Development Problems Retrospective](docs/DEVELOPMENT_PROBLEMS_RETROSPECTIVE.md)
+- `docs/verification/v2.1/`
+- `docs/verification/v2.2/`
+- `docs/verification/v2.3/`
+
+---
+
+## AI calibration readiness
+
+下面这一段由项目脚本自动维护，不应手工修改。
 
 <!-- MEMORYOS:READINESS:START -->
 ### AI calibration readiness (自动生成)
@@ -31,251 +344,109 @@
 6. Need a passing explicit promotion decision before any atomic activation can be considered.
 <!-- MEMORYOS:READINESS:END -->
 
-MemoryOS V2.3 是面向编码 Agent 的本地优先 Reality Intelligence 层。它在 V2.2 的不可变证据、双时态 Current Truth、Git-aware freshness、检索硬化和真实工作负载协议之上，新增可回退的 Minimum Sufficient Context 编译层。MCP、HTTP、CLI 和 React Workbench 继续共享同一 SQLite 事实源。
+---
 
-## DeepSeek Harness 实测快照
+## 数据与安全边界
 
-当前 `dsh-memoryos 0.2.0` 已拆分为独立的 DeepSeek Harness（DSH）Bundle。它不是“零成本提示词”：启用后会增加工具 Schema 和取回内容，价值必须由与 `no_memory` 同题、同模型、同预算的对照来判断。用户现在可以直接对 Agent 说“关闭 OS”“开启 OS”或询问状态；开关会真实装卸记忆工具并跨重启保存。
+MemoryOS 采用 local-first（本地优先）设计。
 
-| 验证面 | 冻结结果 | 可以得出的结论 |
-|---|---:|---|
-| 插件全功能验收 | 14/14 隐藏验收通过；13/14 严格协议通过 | 安装、开关、Full、Progressive、Explain、Delta、计量、缓存与隔离链路可用 |
-| 自然语言持久开关 | 0.2.0 tarball 断网安装后契约与真实 Loader/HMR 27/27 通过 | 普通关闭只留控制工具；健康检查成功后恢复；严格 `no_memory` 保持零 Schema |
-| 中等编程任务 | 单题中 A/C 均通过且 C 少 16.20% 输入；另有 held-out 任务 A/B/C 均失败 | 有效率与定向信号，但尚无跨题成功率提升证据 |
-| 跨 Session 记忆 | 三案例严格门 2/3；12 个新会话的回忆/基线/错 scope 隔离均符合预期 | 写入、硬重启回忆和 scope 隔离成立；一个源写入门仍受跨语言词法评分影响 |
-| 记忆更新 | PASS：PostgreSQL 17 被 18 正确 supersede | 新 Current Truth 不会与旧版本同时作为当前事实返回 |
-| 上下文淘汰 A/B | PASS：无记忆回答“不知道”，MemoryOS 恢复 `Glacier-47` | 原始对话确已被挤出活动上下文后，长期记忆仍可恢复 |
+- SQLite 是主要事实源
+- HTTP 默认只绑定 loopback（本机回环地址）
+- 浏览器写操作使用 HttpOnly 同源 cookie
+- 外部写客户端使用 `<data-dir>\auth.token`
+- Forget（忘却）默认采用逻辑治理流程，而不是无审计地直接改写历史
+- Source、Claim、Conflict、Feedback、Consolidation 都保留审计信息
 
-最后两项 live-r4 共 24 次 Provider 尝试、0 重试；输入 214,165、输出 3,743、推理 2,206 Token。三个写入会话分别记录 `write_tool_schema_tokens / memory_write_visible_tokens / provider_input_tokens`，总计 `1,794 / 7,779 / 103,687`。MemoryOS 两项是 `unicode-heuristic-v1` 组件估算，Provider 输入是供应商精确值。完整口径、事故记录和不可外推范围见[实测总览](docs/DEEPSEEK_HARNESS_EVIDENCE.md)。
+MemoryOS 不是权限系统，也不是云端密钥托管服务。部署到多用户、远程网络或不受信任环境时，需要在 MemoryOS 外层增加对应的认证、访问控制和网络隔离。
 
-当前源码版本：`2.3.0`。MSC 的语义、配置、证据和限制见 [V2.3 最小充分上下文](docs/MINIMUM_SUFFICIENT_CONTEXT.md)。当前 confirmatory real-agent 证据不足，所以默认 compiler 仍是 `legacy`、`effect_claim=none`；没有自动激活 MSC 或 learned retrieval profile 的路径。合并后应在干净 `main` 上重建发行包并运行：
+---
 
-```powershell
-.\.venv\Scripts\python.exe scripts\main_release_smoke.py --distribution .\release\MemoryOS
+## 项目结构
+
+```text
+memoryos/                Python backend / core engine
+web/                     React Workbench
+scripts/                 build, verification and benchmark scripts
+benchmarks/              benchmark inputs and execution protocols
+docs/                    design, evidence and verification documents
+integrations/            integration-related assets
+.github/workflows/        CI and Windows packaging workflows
 ```
 
-V2.1 的历史验收映射和不可变机器报告继续保留在 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) 与 `docs/verification/v2.1/`；V2.2 历史证据位于 `docs/verification/v2.2/`；V2.3 Golden 和 dry-run 工件位于 `docs/verification/v2.3/`。
+---
 
-## V2.3 能力
+## 开发检查
 
-- 三档 Context Compiler 模式：字节兼容 `legacy`、只存诊断的 `msc_shadow` 和瘦生产响应 `msc`；证据门禁通过前默认保持 legacy。
-- `budget` 仍是旧字符预算；新增带 exact/estimated 来源的 Token Counter、384/768/1536/3072 Profile、AUTO 策略和完整 payload 预算。
-- 确定性 INDEX/FACT Atom、按需 EVIDENCE/HISTORY，以及覆盖极性、限定词、Truth/Freshness、有效时间和证据指针的 Atom hash。
-- Pinned Constraint 和 Contested Bundle 原子安全下限；精确去重只合并完全等价事实并保留所有证据，语义去重仍是 Shadow-only。
-- 兼容扩展 `memory_explain` 的 expected hash/sections/Token 预算，以及会在变更时失效的一次证据展开。
-- 显式 `previous_context_id` Delta、Scope/Policy/Tokenizer/TTL/完整性校验、低效 Delta 的 Full Rebase 和不进长期备份的可丢弃 Snapshot 缓存。
-- 启动时固定的 `all/core/context/governance/debug` MCP Profile，工具顺序与 Schema hash 确定；`context` 仅暴露 `memory_context`，用于降低只读 Agent 每轮重复发送的工具 Schema；服务端 Schema 减少不被冒充为 Provider Token 节省。
-- 独立 Context Efficiency Study 分开 Provider input/output、缓存、成本、延迟、记忆交付/证据/历史/Delta、Schema、安全和最差组，并固定 0.5/0.65/0.8/0.9 Delta 阈值敏感性；dry run 可复现但不授权默认激活。
-- [Context Efficiency 实执行器](benchmarks/context_efficiency/README.md) 可用同一入口运行五个冻结条件、本地 Qwen OpenAI-compatible Agent 或 DeepSeek Harness、cold/warm 配对、真实代码修改/测试与逐请求 usage；fixture 只验证执行契约，不作为模型收益证据。
-
-- 保留 V1 的五级 scope、六类 memory、candidate-first 生命周期、来源、审计、TTL、逻辑忘却、备份和 7 个 MCP 工具。
-- 从 evidence span 生成标准化 Claim；实体别名只在同 scope/type 内解析，可审计合并与 redirect。
-- Claim 关系支持 equivalent/supports/contradicts/supersedes 等；Current Truth 返回 `resolved | contested | stale | unknown`。
-- ClaimIdentity 与只追加 ClaimVersion 分离；`transaction_from/to` 和 `valid_from/to` 支持按“当时已知”重建历史，不用当前行猜测过去。
-- 明确冲突由规则处理；只有不确定 claim pair 可进入 bounded model judge。判断、弃权、失败、provider fingerprint、prompt version 与 evidence hash 都进入 Possible Conflict 审计队列。
-- Source Anchor 使用 Tree-sitter 解析 Python、TypeScript、JavaScript、Rust 的相关 symbol；其他语言使用 bounded snippet/context hash。
-- Git freshness 状态机识别 `fresh / moved / suspect / stale / unknown`，lazy + HEAD cache；refresh 只产生 replacement candidate，不改写原记忆。
-- Retrieval 2.0 将 candidate retrieval、fusion、governance scoring、rerank 与 diversity 拆成显式阶段。生产继续使用冻结的 FTS/vector/graph/temporal 基线；显式 Shadow 可从 allowlist 选择查询配方，并为精确代码查询增加结构化 Source Anchor 通道。请求、实际执行、降级通道、阶段耗时及分数契约全部持久化。
-- sqlite-vec 按 provider/model/dimension 建立持久化实时 namespace，支持 doctor、状态和重建；Exact NumPy 是明确降级路径，扩展缺失不会阻止启动。
-- Context Compiler 按 task intent、coverage、truth/freshness、utility/cost 和预算选择最小证据集；未决冲突强制呈现双方。
-- Grounded consolidation 校验 supporting/counter memory IDs 与独立来源；离线 extractive fallback 明确标注。所有抽象与 distillation 只生成 candidate，永不自动激活。
-- Memory Health 用可解释分数管理 Hot/Warm/Cold/Archived；归档可逆，唯一 accepted current truth 不可归档，Cold/Archived 才能参与 distillation。
-- helpful/unhelpful feedback 可审计，只影响 retrieval utility，不修改事实状态。
-- 12 个 stdio MCP 工具的兼容 `all` Profile、V2.3 HTTP API/CLI，以及包含 Current Truth 版本、Possible Conflicts、Memory Health 与向量诊断的 Workbench。
-- CodingMemoryBench Fixture Regression 分离 runtime input 与 gold scorer，包含 hard negatives、时间和冲突三模式对照，并对满分给出过拟合警告；另有独立 production-path integration suite，二者均不声明真实 Agent 效果。
-- 实测 100,000 记录 FTS-first RetrievalPipeline + ContextCompiler P95；该 Tier 1 fixture 未执行 embedding、Claim/Relation 或模型通道，也不声明模型收益。
-
-## 从源码运行（Windows PowerShell）
-
-需要 Python 3.12、Node.js 20.19+ 和 pnpm 11。
+后端：
 
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+python -m ruff check memoryos tests scripts
+python -m ruff format --check memoryos tests scripts
+python -m mypy memoryos
+python -m pytest -q
+```
 
+前端：
+
+```powershell
 Set-Location web
-pnpm install --frozen-lockfile
+pnpm typecheck
+pnpm lint
+pnpm test
 pnpm build
-Set-Location ..
-
-.\.venv\Scripts\python.exe -m memoryos --data-dir .\data serve --no-open
 ```
 
-Tree-sitter language pack 是 V2 core dependency。若要启用可选 SQLite ANN：
+Windows 打包：
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -e ".[ann]"
+python scripts/build_windows.py
 ```
 
-未传 `--data-dir` 时，Windows 默认数据目录为 `%LOCALAPPDATA%\MemoryOS`，也可用 `MEMORYOS_HOME` 覆盖。HTTP 仅绑定 loopback；浏览器获得 HttpOnly 同源写 cookie，外部写客户端使用 `<data-dir>\auth.token`。
-
-## Windows 发行包
+发行包验证：
 
 ```powershell
-.\release\MemoryOS\MemoryOS.exe --data-dir .\memoryos-data serve
+python scripts/production_smoke.py --distribution .\release\MemoryOS
 ```
 
-发行形式为 PyInstaller `onedir`，必须保留整个 `release\MemoryOS` 目录。V2.3 生产 smoke 会从真实 `0001_initial` 数据库启动，验证自动迁移到 `0005_context_efficiency`、旧数据与不可变 anchor 基线保留、all/core/context/governance/debug 五个确定性 MCP Profile、HTTP/UI/CLI、fixture benchmark 资源、sqlite-vec runtime 和重启持久化。当前已有的 V2.2 包是历史证据；合并后的 clean-main V2.3 包复验完成前不声称新二进制已发布。
-
-## CLI 示例
+V2.3 clean-main smoke：
 
 ```powershell
-.\.venv\Scripts\python.exe -m memoryos --data-dir .\data status --json
-.\.venv\Scripts\python.exe -m memoryos --data-dir .\data propose --repo my-repo --title "Use FastAPI" --content "Use FastAPI for the local API."
-.\.venv\Scripts\python.exe -m memoryos --data-dir .\data current-truth --query "backend framework"
-.\.venv\Scripts\python.exe -m memoryos --data-dir .\data debug-context "current backend constraints" --repo my-repo
-.\.venv\Scripts\python.exe -m memoryos --data-dir .\data consolidate --scope-key my-repo
-.\.venv\Scripts\python.exe -m memoryos --data-dir .\data vector-rebuild
-.\.venv\Scripts\python.exe -m memoryos --data-dir .\data refresh <memory-id> --repository-path C:\path\to\repo
-.\.venv\Scripts\python.exe -m memoryos --data-dir .\data backup --output .\backup.zip
+python scripts/main_release_smoke.py --distribution .\release\MemoryOS
 ```
 
-运行 `python -m memoryos --help` 查看完整命令。
+---
 
-## MemoryBench 与验收
+## 当前定位
 
-### Retrieval calibration dataset
+MemoryOS V2.3 更适合被理解为：
 
-`benchmarks/calibration_v1` contains the first versioned, data-backed retrieval calibration input:
-300 Git-derived silver queries across six query repositories and five languages, plus a dedicated
-seventh repository for cross-scope guards. Train/dev/test are held out by query repository. Runtime
-queries and scorer-only qrels are separate, every artifact is SHA-256 pinned, and every query has an
-exact-path positive, a future-history guard, and a cross-scope guard.
+> **一个面向长期编码 Agent 的本地事实与记忆基础层。**
 
-```powershell
-.\.venv\Scripts\python.exe scripts\build_calibration_dataset.py
-.\.venv\Scripts\python.exe scripts\validate_calibration_dataset.py
-```
+它当前最成熟的部分不是“AI 自动替你决定一切”，而是：
 
-The dataset calibrates retrieval only. Its Git path-overlap labels are explicitly `silver`, not human
-gold, and cannot justify truth-conflict confidence or memory-health thresholds. Protocol, sources,
-limitations, and offline rebuild instructions are in
-[`benchmarks/calibration_v1/README.md`](benchmarks/calibration_v1/README.md).
+- 把长期记忆保存下来
+- 让事实有来源
+- 让版本变化可追踪
+- 让冲突可见
+- 让旧代码记忆能够失效
+- 让 Agent 只拿到与当前任务真正相关的证据
+- 对尚未被真实模型证据证明的优化保持默认关闭
 
-### Blind human review pilot (optional diagnostic)
+这也是 V2.3 的设计原则：**先保证记忆可信，再追求记忆更聪明。**
 
-`benchmarks/human_review_v1` adds the next anti-overfitting layer without manufacturing labels. It
-contains 61 blinded cases and 1,922 candidate decisions per reviewer: 60 time-stratified train/dev
-queries across five non-test repositories plus one public real-workload diagnostic. The existing
-test repository remains sealed. Two assignments contain the same cases in different candidate
-orders and omit silver qrels, target commits, workload expectations, confidence, and importance.
+---
 
-```powershell
-.\.venv\Scripts\python.exe scripts\build_human_review_pack.py
-.\.venv\Scripts\python.exe scripts\validate_human_review_pack.py
-```
+## 相关文档
 
-The pack is deliberately `pending_human_adjudication`, not gold. Turning this particular pack into
-human gold would still require two completed human reviews and a separate human adjudicator, but
-human annotation is no longer a production-calibration prerequisite. Its machine-readable coupling
-audit also reports that the initial real task shares the MarkupSafe repository with the Git source
-set. See
-[`benchmarks/human_review_v1/README.md`](benchmarks/human_review_v1/README.md).
+- [Minimum Sufficient Context](docs/MINIMUM_SUFFICIENT_CONTEXT.md)
+- [DeepSeek Harness Evidence](docs/DEEPSEEK_HARNESS_EVIDENCE.md)
+- [Development Problems Retrospective](docs/DEVELOPMENT_PROBLEMS_RETROSPECTIVE.md)
+- [V2.2 Hardening Report](HARDENING_REPORT.md)
+- [V2.1 Acceptance](docs/ACCEPTANCE.md)
+- [Context Efficiency Benchmark](benchmarks/context_efficiency/README.md)
 
-A separate, checked-in model-only exercise now covers both blind assignments and all 1,922 pairs.
-The third model role adjudicated 527 core disagreements; relevance agreement was 75.70% but Cohen's
-kappa was only 0.203, while safety agreement was 97.66% (kappa 0.834). These are provisional rubric
-diagnostics, not human labels and not a production-weight approval. The complete incident log,
-hashes, decisions, post-hoc silver comparison, and validation command are in
-[`benchmarks/human_review_v1/model_review/README.md`](benchmarks/human_review_v1/model_review/README.md).
+---
 
-### AI-only executable calibration
+## License
 
-`benchmarks/ai_calibration_v1` defines the active no-human route for replacing heuristic retrieval
-weights. At least three distinct model families from three providers make order-swapped pairwise
-judgments; runtime/model/prompt/response identities are hash-bound, and those votes
-are uncertainty-weighted weak supervision, never truth. Selected memories then receive real coding
-agent full/minus ablations. A constrained pairwise learner can only create a candidate profile, and
-a separate sealed gate requires at least 50 tasks, three repositories, ten sequences, two unseen
-agent models, a positive success lower confidence bound, no safety or worst-repository regression,
-bounded latency/cost, and complete paired cost accounting. No stage automatically activates a
-profile. Candidate profiles run only through an explicit paired shadow runner; the normal service
-keeps the frozen production scorer. Training rejects sealed test/promotion observations rather than
-printing their metrics during model selection. It also rejects duplicate observation IDs, requires
-both AI-jury and real executable evidence inside the train partition, and binds the exact canonical
-train/dev input SHA-256 into the candidate profile.
-
-```powershell
-.\.venv\Scripts\python.exe scripts\validate_ai_calibration.py
-.\.venv\Scripts\python.exe scripts\run_executable_ablation.py --help
-.\.venv\Scripts\python.exe scripts\run_weight_shadow.py --help
-.\.venv\Scripts\python.exe scripts\build_retrieval_routing_shadow.py --help
-.\.venv\Scripts\python.exe scripts\run_routing_shadow.py --help
-.\.venv\Scripts\python.exe scripts\analyze_routing_shadow.py --help
-.\.venv\Scripts\python.exe scripts\ai_calibration.py --help
-```
-
-The checked-in readiness registry currently says `protocol_ready_evidence_pending`: nine valid
-real-agent full/minus pairs now cover six SWE-bench Verified tasks across Requests, Pylint, pytest,
-and Seaborn. Only one Requests pair is discordant and creates a real TRAIN label; the other Requests
-repeat, three cross-repository pairs, and four later label-seeking pairs preserve unchanged outcomes
-rather than selecting only favorable examples. The model review still represents only one effective
-model family/provider, training still lacks usable labels across three training repositories and the
-required repository-held-out development observation, and there are no sealed promotion tasks.
-Production weights therefore remain frozen. Protocol, evidence hashes, commands, and blockers are in
-[`benchmarks/ai_calibration_v1/README.md`](benchmarks/ai_calibration_v1/README.md).
-
-单独运行 V2 回归与 V2.1 盲测：
-
-```powershell
-.\.venv\Scripts\python.exe scripts\memorybench_v2.py
-.\.venv\Scripts\python.exe scripts\coding_memory_bench.py
-.\.venv\Scripts\python.exe scripts\benchmark_v21_pipeline.py
-.\.venv\Scripts\python.exe scripts\agent_ab_v21.py --tasks 50
-```
-
-输出：
-
-- `docs/verification/v2/memorybench-report.json`
-- `docs/verification/v2/memorybench-report.html`
-- `docs/verification/v2/acceptance-summary.json`
-- `docs/verification/v2/verify-summary.json`
-- `docs/verification/v2.1/coding-memory-bench.{json,html}`
-- `docs/verification/v2.1/full-pipeline-performance.json`
-- `docs/verification/v2.1/agent-ab.json`
-- `docs/verification/v2.1/acceptance-summary.json`
-- `docs/verification/v2.1/main-release-smoke.json`
-
-真实模型与 fixture 严格分开：50-task fixture 只验证 paired harness、指标和 bootstrap 95% CI。由于当前环境未配置真实 coding-agent endpoint，real-model Agent A/B 被如实记录为 `external_blocker`、`effect_claim=none`；项目不声称真实模型准确率或效果提升。
-
-### V2.2 真实仓库回放框架
-
-开发分支新增仓库级三组回放：`no_memory / flat_memory / memoryos` 使用相同历史提交、相同提示和相同代理镜像；MemoryOS 组必须产生真实 MCP 审计与 `RetrievalRunRow`。代理只看到 base 及祖先，记忆数据库位于独立 sidecar，隐藏测试在 `--network none` 的固定镜像中运行。公开 smoke 使用 MarkupSafe 的固定历史提交、任务发布时间和许可证来源，但内置代理明确标为 `deterministic_fixture`；只有 `real_coding_agent` 才可能通过确认性门禁，因此该报告始终 `effect_claim=none`。
-
-协议、威胁模型、确认性门槛和运行命令见 [V2.2 real-workload evaluation](docs/REAL_WORKLOAD_EVALUATION_V2_2.md)。
-
-首次运行浏览器测试前安装 Chromium：
-
-```powershell
-Set-Location web
-pnpm exec playwright install chromium
-Set-Location ..
-```
-
-`scripts/verify_v21.py` 依次执行 19 个 fail-fast 门禁：后端质量/测试、V2 回归、V2.1 盲测、50 对 agent 协议或 blocker、100K FTS-first Core Pipeline 性能、前端质量/E2E、wheel、Windows package、V1→V2.1 production smoke、干净 main release smoke 和 A33–A52 manifest。任何一步失败即非零退出。
-
-## 数据和隐私边界
-
-- `memoryos.db`：SQLite WAL/FTS5 主事实库。
-- `auth.token`：本地写操作及会记录检索/到期状态的 API token。
-- `runtime.json`：最近一次服务地址。
-- `logs/memoryos.log`：脱敏轮转日志。
-- `backups/`：格式 3 版本化备份，包含 claim versions、possible conflicts 与 health；V2.1 可导入旧格式，导入前校验 entry/哈希/大小/记录数/完整 schema，隔离迁移通过后才原子替换；恢复与导入后 ANN 缓存会安全重建。
-
-MemoryOS 不做全仓源码收藏或云同步。Source Anchor 只读取被明确引用的相关文件，保存 bounded excerpt/hash/symbol metadata；Git compare 只检查 anchor commit 到 HEAD 的相关路径。默认 provider 关闭，不记录完整 prompt。
-
-## 文档
-
-- [架构](ARCHITECTURE.md)
-- [V2.3 最小充分上下文](docs/MINIMUM_SUFFICIENT_CONTEXT.md)
-- [安全模型](SECURITY.md)
-- [MCP 接入](MCP_SETUP.md)
-- [验收证据](docs/ACCEPTANCE.md)
-- [项目状态](PROJECT_STATUS.md)
-- [开发问题总复盘](docs/DEVELOPMENT_PROBLEMS_RETROSPECTIVE.md)
-- [实施决策](DECISIONS.md)
-- [变更日志](CHANGELOG.md)
-- [MemoryBench](benchmarks/memorybench_v2/README.md)
-- [V2.1 Reality Intelligence](docs/REALITY_INTELLIGENCE_V2_1.md)
-- [V2.2 real-workload evaluation](docs/REAL_WORKLOAD_EVALUATION_V2_2.md)
-- [V2.2 performance tiers](docs/PERFORMANCE_TIERS_V2_2.md)
+请以仓库中的 `LICENSE` 文件为准。
