@@ -1,4 +1,5 @@
 docs/verification/v2.2/markupsafe-public-smoke/*.json text eol=lf
+docs/verification/v2.3/*.json text eol=lf
 benchmarks/real_workload/public_smoke/*.json text eol=lf
 benchmarks/real_workload/public_smoke/hidden/*.patch text eol=lf
 benchmarks/calibration_v1/*.json text eol=lf
