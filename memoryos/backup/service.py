@@ -113,7 +113,7 @@ IMPORT_TYPE_ORDER = (
     "audit",
     "setting",
 )
-RESTORE_MODELS: tuple[type[Any], ...] = (
+RESTORE_MODELS: tuple[type[Base], ...] = (
     RepositoryRow,
     SourceRow,
     MemoryRow,
@@ -516,7 +516,9 @@ def _validate_runtime_schema(database: Database) -> None:
                 f"{table_name}: {', '.join(sorted(missing_columns))}"
             )
     with database.engine.connect() as connection:
-        version = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+        version: str = connection.execute(
+            text("SELECT version_num FROM alembic_version")
+        ).scalar_one()
         if version != CURRENT_SCHEMA_VERSION:
             raise BackupError("backup database schema did not migrate to the current version")
         foreign_key_error = connection.execute(text("PRAGMA foreign_key_check")).first()

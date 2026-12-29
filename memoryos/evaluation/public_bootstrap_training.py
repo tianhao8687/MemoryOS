@@ -729,7 +729,7 @@ def _feature_scales(pairs: Sequence[_PreferencePair]) -> np.ndarray:
     scales = np.sqrt(
         np.sum(squared * sample_weights[:, None], axis=0) / max(float(sample_weights.sum()), 1.0)
     )
-    return np.where(scales < 1e-9, 1.0, scales)
+    return np.asarray(np.where(scales < 1e-9, 1.0, scales), dtype=np.float64)
 
 
 def _fit_weights(

@@ -974,7 +974,7 @@ def _fit_pairwise_weights(
             learned[index] = max(0.0, learned[index])
         for index in non_positive_indices:
             learned[index] = min(0.0, learned[index])
-    return learned / feature_scales
+    return np.asarray(learned / feature_scales, dtype=np.float64)
 
 
 def _metrics_for(

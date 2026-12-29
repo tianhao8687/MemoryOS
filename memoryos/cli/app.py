@@ -210,9 +210,13 @@ def search(
 ) -> None:
     database, service, _ = _runtime(context).components()
     try:
-        console.print_json(
-            data=service.search(SearchRequest(query=query, scope_key=repo, limit=limit))
+        request = SearchRequest(
+            query=query,
+            scope_type=ScopeType.REPOSITORY if repo is not None else None,
+            scope_key=repo,
+            limit=limit,
         )
+        console.print_json(data=service.search(request))
     finally:
         database.close()
 
